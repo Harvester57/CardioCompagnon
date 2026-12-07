@@ -15,7 +15,33 @@ import {
 } from './shared';
 
 export const DEFAULT_GEMINI_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta';
-export const DEFAULT_GEMINI_MODEL = 'gemini-4-hydrogen';
+export const DEFAULT_GEMINI_MODEL = 'gemini-3.8-flash';
+
+const GEMINI_MAX_RETRIES = 2;
+const GEMINI_RETRY_BASE_DELAY_MS = 1_000;
+const GEMINI_MAX_RETRY_DELAY_MS = 10_000;
+const RETRYABLE_HTTP_STATUSES = new Set([429, 503]);
+
+export interface GeminiAdapterOptions {
+  sleepImpl?: (ms: number) => Promise<void>;
+}
+
+function defaultSleep(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
+
+function computeRetryDelayMs(response: Response, attempt: number): number {
+  const retryAfterRaw = response.headers.get('retry-after')?.trim();
+  if (retryAfterRaw) {
+    const seconds = Number(retryAfterRaw);
+    if (Number.isFinite(seconds) && seconds > 0) {
+      return Math.min(Math.round(seconds * 1_000), GEMINI_MAX_RETRY_DELAY_MS);
+    }
+  }
+  return Math.min(GEMINI_RETRY_BASE_DELAY_MS * 2 ** attempt, GEMINI_MAX_RETRY_DELAY_MS);
+}
 
 interface GeminiPart {
   text?: string;
@@ -47,6 +73,7 @@ function buildGeminiUrl(endpointUrl: string | undefined, modelName: string): str
 export function createGeminiAdapter(
   config: AppSettings['aiHelper'],
   fetchImpl?: typeof fetch,
+  options?: GeminiAdapterOptions,
 ): AiProviderAdapter {
   const apiKey = config.apiKey?.trim();
   if (!apiKey) {
@@ -59,40 +86,60 @@ export function createGeminiAdapter(
   const modelName = config.modelName?.trim() || DEFAULT_GEMINI_MODEL;
   const url = buildGeminiUrl(config.endpointUrl, modelName);
   const fetchFn = resolveFetch(fetchImpl);
+  const sleepFn = options?.sleepImpl ?? defaultSleep;
 
   async function callGenerateContent(
     systemPrompt: string,
     userParts: GeminiPart[],
   ): Promise<string> {
-    let response: Response;
-    try {
-      response = await fetchFn(url, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-goog-api-key': apiKey!,
+    const requestInit: RequestInit = {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-goog-api-key': apiKey!,
+      },
+      body: JSON.stringify({
+        systemInstruction: {
+          parts: [{ text: systemPrompt }],
         },
-        body: JSON.stringify({
-          systemInstruction: {
-            parts: [{ text: systemPrompt }],
+        contents: [
+          {
+            role: 'user',
+            parts: userParts,
           },
-          contents: [
-            {
-              role: 'user',
-              parts: userParts,
-            },
-          ],
-          generationConfig: {
-            temperature: 0.1,
-            responseMimeType: 'application/json',
-          },
-        }),
-      });
-    } catch (error) {
+        ],
+        generationConfig: {
+          temperature: 0.1,
+          responseMimeType: 'application/json',
+        },
+      }),
+    };
+
+    let response: Response | undefined;
+    for (let attempt = 0; attempt <= GEMINI_MAX_RETRIES; attempt += 1) {
+      try {
+        response = await fetchFn(url, requestInit);
+      } catch (error) {
+        throw new AiServiceError(
+          'NETWORK_ERROR',
+          "Impossible de joindre l'API Gemini. Veuillez vérifier votre connexion Internet.",
+          { cause: error },
+        );
+      }
+
+      if (RETRYABLE_HTTP_STATUSES.has(response.status) && attempt < GEMINI_MAX_RETRIES) {
+        const delayMs = computeRetryDelayMs(response, attempt);
+        await sleepFn(delayMs);
+        continue;
+      }
+
+      break;
+    }
+
+    if (!response) {
       throw new AiServiceError(
         'NETWORK_ERROR',
         "Impossible de joindre l'API Gemini. Veuillez vérifier votre connexion Internet.",
-        { cause: error },
       );
     }
 
@@ -106,6 +153,23 @@ export function createGeminiAdapter(
       } catch {
         // Ignore non-JSON error body.
       }
+
+      if (response.status === 503) {
+        throw new AiServiceError(
+          'PROVIDER_ERROR',
+          `Le modèle Gemini « ${modelName} » est temporairement surchargé (HTTP 503)${providerDetail}. Veuillez réessayer dans quelques secondes ou choisir un modèle plus léger (par exemple gemini-2.5-flash-lite) dans les Paramètres.`,
+          { status: response.status },
+        );
+      }
+
+      if (response.status === 429) {
+        throw new AiServiceError(
+          'PROVIDER_ERROR',
+          `Limite de requêtes de l'API Gemini atteinte (HTTP 429)${providerDetail}. Veuillez patienter quelques instants avant de réessayer.`,
+          { status: response.status },
+        );
+      }
+
       throw new AiServiceError(
         'PROVIDER_ERROR',
         `Erreur de l'API Gemini (HTTP ${response.status})${providerDetail}.`,

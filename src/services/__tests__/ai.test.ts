@@ -9,7 +9,7 @@ import {
   createAiAdapter,
 } from '../ai/adapter';
 import { extractReportWithAi } from '../ai/extract-report';
-import { DEFAULT_GEMINI_MODEL } from '../ai/gemini.adapter';
+import { DEFAULT_GEMINI_MODEL, createGeminiAdapter } from '../ai/gemini.adapter';
 import { askWikiWithAi, selectRelevantWikiSnippets } from '../ai/wiki-qa';
 
 function createMockResponse(body: unknown, status = 200): Response {
@@ -348,9 +348,9 @@ describe('AI services (garde-fous, adaptateurs Gemini/OpenAI/Ollama, extraction 
       { fetchImpl: fetchMock as unknown as typeof fetch },
     );
 
-    expect(DEFAULT_GEMINI_MODEL).toBe('gemini-4-hydrogen');
+    expect(DEFAULT_GEMINI_MODEL).toBe('gemini-3.8-flash');
     const [calledUrl] = fetchMock.mock.calls[0] as [string, RequestInit];
-    expect(calledUrl).toContain('models/gemini-4-hydrogen:generateContent');
+    expect(calledUrl).toContain('models/gemini-3.8-flash:generateContent');
 
     expect(response.answerFr).toContain('NT-proBNP');
     expect(response.citedArticles).toEqual([
@@ -380,5 +380,118 @@ describe('AI services (garde-fous, adaptateurs Gemini/OpenAI/Ollama, extraction 
     expect(response.citedArticles).toEqual([]);
     expect(response.answerFr).toMatch(/Aucun article correspondant/i);
     expect(response.disclaimerFr).toBe(AI_MEDICAL_DISCLAIMER_FR);
+  });
+
+  it('reessaie automatiquement avec backoff exponentiel sur HTTP 503 Gemini puis reussit', async () => {
+    const sleepSpy = vi.fn().mockResolvedValue(undefined);
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        createMockResponse({ error: { message: 'This model is currently experiencing high demand.' } }, 503),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ error: { message: 'Service Unavailable' } }), {
+          status: 503,
+          headers: { 'Content-Type': 'application/json', 'Retry-After': '3' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        createMockResponse({
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    text: JSON.stringify({
+                      kind: 'lab',
+                      extractedFields: { ldlGL: 0.48 },
+                      warningsFr: [],
+                    }),
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+      );
+
+    const adapter = createGeminiAdapter(
+      {
+        enabled: true,
+        provider: 'gemini',
+        apiKey: 'gemini-test-key',
+      },
+      fetchMock as unknown as typeof fetch,
+      { sleepImpl: sleepSpy },
+    );
+
+    const proposal = await adapter.extractFromTextOrFile({ text: 'LDL : 0,48 g/L' });
+
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(sleepSpy).toHaveBeenNthCalledWith(1, 1_000);
+    expect(sleepSpy).toHaveBeenNthCalledWith(2, 3_000);
+    expect(proposal.extractedFields.ldlGL).toBe(0.48);
+  });
+
+  it('retourne un message francais explicite apres epuisement des essais sur HTTP 503 Gemini', async () => {
+    const sleepSpy = vi.fn().mockResolvedValue(undefined);
+    const fetchMock = vi.fn().mockImplementation(() =>
+      Promise.resolve(
+        createMockResponse(
+          { error: { message: 'This model is currently experiencing high demand.' } },
+          503,
+        ),
+      ),
+    );
+
+    const adapter = createGeminiAdapter(
+      {
+        enabled: true,
+        provider: 'gemini',
+        apiKey: 'gemini-test-key',
+      },
+      fetchMock as unknown as typeof fetch,
+      { sleepImpl: sleepSpy },
+    );
+
+    await expect(
+      adapter.extractFromTextOrFile({ text: 'LDL : 0,48 g/L' }),
+    ).rejects.toMatchObject({
+      code: 'PROVIDER_ERROR',
+      status: 503,
+      message: expect.stringMatching(/temporairement surchargé.*gemini-2\.5-flash-lite/i),
+    });
+
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(sleepSpy).toHaveBeenCalledTimes(2);
+    expect(sleepSpy).toHaveBeenNthCalledWith(1, 1_000);
+    expect(sleepSpy).toHaveBeenNthCalledWith(2, 2_000);
+  });
+
+  it('ne reessaie pas une erreur non transitoire Gemini (HTTP 401)', async () => {
+    const sleepSpy = vi.fn().mockResolvedValue(undefined);
+    const fetchMock = vi.fn().mockResolvedValue(
+      createMockResponse({ error: { message: 'API key not valid.' } }, 401),
+    );
+
+    const adapter = createGeminiAdapter(
+      {
+        enabled: true,
+        provider: 'gemini',
+        apiKey: 'bad-key',
+      },
+      fetchMock as unknown as typeof fetch,
+      { sleepImpl: sleepSpy },
+    );
+
+    await expect(
+      adapter.extractFromTextOrFile({ text: 'LDL : 0,48 g/L' }),
+    ).rejects.toMatchObject({
+      code: 'PROVIDER_ERROR',
+      status: 401,
+    });
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(sleepSpy).not.toHaveBeenCalled();
   });
 });

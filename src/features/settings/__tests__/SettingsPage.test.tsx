@@ -564,7 +564,7 @@ describe('SettingsPage (Module 7 -- Parametres & Profil)', () => {
     expect(aiToggle).not.toBeChecked();
     expect(screen.getByLabelText(/Nom du modèle/i)).toHaveAttribute(
       'placeholder',
-      'gemini-4-hydrogen',
+      'gemini-3.8-flash',
     );
 
     expect(screen.getByLabelText(/Avertissement vie privée assistant IA/i)).toHaveTextContent(
